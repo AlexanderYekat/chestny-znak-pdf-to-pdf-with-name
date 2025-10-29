@@ -478,7 +478,7 @@ def extract_datamatrix_image_with_pymupdf(pdf_path, page_index=0, debug=False, d
             print(f"PyMuPDF ошибка: {e}")
         return None
 
-def create_multi_page_pdf(pages_text, csv_path, output_path, font_name, label_width_mm=99, label_height_mm=173, debug=False, source_pdf_path=None, fixed_box=None):
+def create_multi_page_pdf(pages_text, csv_path, output_path, font_name, label_width_mm=99, label_height_mm=173, debug=False, source_pdf_path=None, fixed_box=None, image_top_margin_mm=2.0, gap_below_image_mm=3.0):
     """Создать многостраничный PDF"""
     from reportlab.pdfbase import pdfmetrics
     
@@ -542,32 +542,41 @@ def create_multi_page_pdf(pages_text, csv_path, output_path, font_name, label_wi
         dm_image.save(img_byte_arr, format='PNG')
         img_byte_arr.seek(0)
         
-        # Add DataMatrix to PDF using ImageReader
-        c.drawImage(ImageReader(img_byte_arr), 5*mm, label_height_mm*mm - 25*mm, width=25*mm, height=25*mm)
+        # Add DataMatrix to PDF using ImageReader with preserved aspect ratio
+        img_width_px, img_height_px = dm_image.size
+        if img_width_px > 0 and img_height_px > 0:
+            # Сохраняем пропорции: используем реальный размер картинки
+            # Конвертируем пиксели в мм (при dpi=400: 400 px = 25.4 мм, 1 px = 0.0635 мм)
+            px_to_mm = 25.4 / 400.0  # Для dpi=400, можно настроить под ваш dpi
+            width_mm = img_width_px * px_to_mm
+            height_mm = img_height_px * px_to_mm
+        else:
+            width_mm = 30
+            height_mm = 30
         
-        # Add code text (small font, below DataMatrix)
-        code_text = extracted_text[:19] + "..." if len(extracted_text) > 19 else extracted_text
-        c.setFont(font_name, 8)
-        c.drawString(5*mm, label_height_mm*mm - 30*mm, code_text)
+        # Позиционируем картинку от верхнего края с учётом её высоты
+        top_margin_mm = image_top_margin_mm
+        image_y = label_height_mm*mm - top_margin_mm*mm - height_mm*mm
+        c.drawImage(ImageReader(img_byte_arr), 5*mm, image_y, width=width_mm*mm, height=height_mm*mm, preserveAspectRatio=True)
         
-        # Add product name
-        c.setFont(font_name, 10)
+        # Add product name (reduced font size) — ниже картинки с зазором
+        c.setFont(font_name, 7)
         # Wrap text if too long
         words = product_name.split()
-        y_pos = label_height_mm*mm - 35*mm
+        y_pos = image_y - gap_below_image_mm*mm
         line_width = label_width_mm - 10  # Leave margins
         
         current_line = []
         current_width = 0
         
         for word in words:
-            word_width = c.stringWidth(word + ' ', font_name, 10) / mm
+            word_width = c.stringWidth(word + ' ', font_name, 7) / mm
             if current_width + word_width > line_width:
                 # Draw current line and start new one
                 c.drawString(5*mm, y_pos, ' '.join(current_line))
                 current_line = [word]
                 current_width = word_width
-                y_pos -= 5*mm
+                y_pos -= 3.5*mm
             else:
                 current_line.append(word)
                 current_width += word_width
@@ -584,7 +593,7 @@ def create_multi_page_pdf(pages_text, csv_path, output_path, font_name, label_wi
     print(f"PDF сохранён: {output_path}")
 
 
-def create_pdf_label(gs1_code, product_name, output_path, label_width_mm=99, label_height_mm=173, font_path=None):
+def create_pdf_label(gs1_code, product_name, output_path, label_width_mm=99, label_height_mm=173, font_path=None, image_top_margin_mm=2.0, gap_below_image_mm=3.0):
     """Создать PDF с ярлыком"""
     # Page size in mm
     page_size = (label_width_mm * mm, label_height_mm * mm)
@@ -626,26 +635,35 @@ def create_pdf_label(gs1_code, product_name, output_path, label_width_mm=99, lab
     dm_image.save(img_byte_arr, format='PNG')
     img_byte_arr.seek(0)
     
-    # Add DataMatrix to PDF using ImageReader (no temp files)
-    c.drawImage(ImageReader(img_byte_arr), 5*mm, label_height_mm*mm - 25*mm, width=25*mm, height=25*mm)
+    # Add DataMatrix to PDF using ImageReader with preserved aspect ratio
+    img_width_px, img_height_px = dm_image.size
+    if img_width_px > 0 and img_height_px > 0:
+        # Сохраняем пропорции: используем реальный размер картинки
+        # Конвертируем пиксели в мм (при dpi=400: 400 px = 25.4 мм, 1 px = 0.0635 мм)
+        px_to_mm = 25.4 / 400.0  # Для dpi=400, можно настроить под ваш dpi
+        width_mm = img_width_px * px_to_mm
+        height_mm = img_height_px * px_to_mm
+    else:
+        width_mm = 30
+        height_mm = 30
     
-    # Add GS1 code text (small font, below DataMatrix)
-    code_text = gs1_code[:19] + "..." if len(gs1_code) > 19 else gs1_code
-    c.setFont(font_name, 8)
-    c.drawString(5*mm, label_height_mm*mm - 30*mm, code_text)
+    # Позиционируем картинку от верхнего края с учётом её высоты
+    top_margin_mm = image_top_margin_mm
+    image_y = label_height_mm*mm - top_margin_mm*mm - height_mm*mm
+    c.drawImage(ImageReader(img_byte_arr), 5*mm, image_y, width=width_mm*mm, height=height_mm*mm, preserveAspectRatio=True)
     
-    # Add product name
-    c.setFont(font_name, 10)
+    # Add product name (reduced font size) — ниже картинки с зазором
+    c.setFont(font_name, 7)
     # Wrap text if too long
     words = product_name.split()
-    y_pos = label_height_mm*mm - 35*mm
+    y_pos = image_y - gap_below_image_mm*mm
     line_width = label_width_mm - 10  # Leave margins
     
     current_line = []
     current_width = 0
     
     for word in words:
-        word_width = c.stringWidth(word + ' ', font_name, 10) / mm
+        word_width = c.stringWidth(word + ' ', font_name, 7) / mm
         if current_width + word_width > line_width:
             # Draw current line and start new one
             c.drawString(5*mm, y_pos, ' '.join(current_line))
@@ -666,15 +684,17 @@ def create_pdf_label(gs1_code, product_name, output_path, label_width_mm=99, lab
 
 def main():
     parser = argparse.ArgumentParser(description='Создание PDF ярлыка из GS1 кода')
-    parser.add_argument('--pdf', required=True, help='Путь к входному PDF файлу')
-    parser.add_argument('--csv', required=True, help='CSV файл с картой товаров')
-    parser.add_argument('--out', default='out.pdf', help='Путь к выходному PDF файлу')
+    parser.add_argument('--pdf', default='test.pdf', help='Путь к входному PDF файлу (по умолчанию test.pdf)')
+    parser.add_argument('--csv', default='ki.csv', help='CSV файл с картой товаров (по умолчанию ki.csv)')
+    parser.add_argument('--out', default='output.pdf', help='Путь к выходному PDF файлу (по умолчанию output.pdf)')
     parser.add_argument('--font', help='Путь к TTF шрифту (опционально)')
-    parser.add_argument('--debug', action='store_true', help='Режим отладки')
-    parser.add_argument('--dm-left', type=float, help='Смещение слева в мм для фиксированного прямоугольника кода')
-    parser.add_argument('--dm-top', type=float, help='Смещение сверху в мм для фиксированного прямоугольника кода')
-    parser.add_argument('--dm-width', type=float, help='Ширина прямоугольника кода в мм')
-    parser.add_argument('--dm-height', type=float, help='Высота прямоугольника кода в мм')
+    parser.add_argument('--debug', action='store_true', default=True, help='Режим отладки (по умолчанию включён)')
+    parser.add_argument('--top-margin', type=float, default=-2.0, help='Верхний отступ изображения в мм (по умолчанию -2.0)')
+    parser.add_argument('--gap-below-image', type=float, default=4.0, help='Зазор под изображением до текста в мм (по умолчанию 4)')
+    parser.add_argument('--dm-left', type=float, default=4.0, help='Смещение слева в мм для фиксированного прямоугольника кода (по умолчанию 4)')
+    parser.add_argument('--dm-top', type=float, default=4.0, help='Смещение сверху в мм для фиксированного прямоугольника кода (по умолчанию 4)')
+    parser.add_argument('--dm-width', type=float, default=24.0, help='Ширина прямоугольника кода в мм (по умолчанию 24)')
+    parser.add_argument('--dm-height', type=float, default=40.0, help='Высота прямоугольника кода в мм (по умолчанию 40)')
     
     args = parser.parse_args()
     
@@ -747,8 +767,13 @@ def main():
         if args.debug:
             print(f"Использую фиксированный прямоугольник: left={args.dm_left}мм, top={args.dm_top}мм, width={args.dm_width}мм, height={args.dm_height}мм")
 
+    # Переопределяем отступы из CLI при наличии (с дефолтами из argparse)
+    image_top_margin_mm = args.top_margin if args.top_margin is not None else -2.0
+    gap_below_image_mm = args.gap_below_image if args.gap_below_image is not None else 4.0
+
     create_multi_page_pdf(pages_text, args.csv, args.out, font_name, 
-                          label_width_mm=width_mm, label_height_mm=height_mm, debug=args.debug, source_pdf_path=args.pdf, fixed_box=fixed_box)
+                          label_width_mm=width_mm, label_height_mm=height_mm, debug=args.debug, source_pdf_path=args.pdf, fixed_box=fixed_box,
+                          image_top_margin_mm=image_top_margin_mm, gap_below_image_mm=gap_below_image_mm)
 
 
 if __name__ == '__main__':
