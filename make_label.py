@@ -26,6 +26,12 @@ except ImportError:
     print("Warning: pylibdmtx not available, DataMatrix generation will be skipped")
     HAS_LIBDMTX = False
 
+# Опционально используем PyMuPDF для извлечения изображений из PDF (находит картинки внутри Form XObject)
+try:
+    import fitz  # PyMuPDF
+    HAS_PYMUPDF = True
+except Exception:
+    HAS_PYMUPDF = False
 
 def get_pdf_dimensions(pdf_path):
     """Получить размеры страниц PDF в мм"""
@@ -92,6 +98,114 @@ def lookup_product_name(csv_path, code):
         return None
 
 
+def extract_datamatrix_by_rasterization(pdf_path, page_index=0, dpi=400, margin_mm=2.0, box_mm=30.0, padding_px=3, debug=False, debug_dir=None):
+    """Растеризовать страницу и вырезать верхний левый квадрат (где обычно DataMatrix).
+
+    - dpi: разрешение растеризации
+    - margin_mm: отступ слева/сверху
+    - box_mm: размер вырезаемой области по стороне (30 мм для более точной обрезки)
+    - padding_px: небольшой отступ после автообрезки
+    Используем умное определение границ: ищем самый плотный квадратный блок.
+    """
+    if not HAS_PYMUPDF:
+        return None
+    try:
+        doc = fitz.open(pdf_path)
+        if page_index < 0 or page_index >= len(doc):
+            return None
+        page = doc[page_index]
+        scale = dpi / 72.0
+        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+        mode = "RGB" if pix.n >= 3 else "L"
+        pil = Image.frombytes(mode, [pix.width, pix.height], pix.samples)
+
+        px_per_mm = dpi / 25.4
+        left = int(margin_mm * px_per_mm)
+        top = int(margin_mm * px_per_mm)
+        size_px = int(box_mm * px_per_mm)
+        right = min(pil.width, left + size_px)
+        bottom = min(pil.height, top + size_px)
+        crop = pil.crop((left, top, right, bottom))
+
+        # Бинаризация
+        gray = crop.convert('L')
+        bw = gray.point(lambda p: 0 if p > 230 else 255, mode='1')
+        
+        # Ищем начальную область bbox в верхней части (DataMatrix всегда сверху)
+        upper_half = int(crop.height * 0.6)  # Увеличиваем до 60% для лучшего захвата
+        upper_region = bw.crop((0, 0, crop.width, upper_half))
+        initial_bbox = upper_region.getbbox()
+        
+        if initial_bbox:
+            # Находим начальные координаты в верхней части
+            x0_init, y0_init, x1_init, y1_init = initial_bbox
+            
+            # Ширина уже найдена правильно
+            w_init = x1_init - x0_init
+            
+            # Теперь ищем полный bbox в вертикальной полосе найденной ширины
+            # Вырезаем вертикальную полосу по ширине DataMatrix и ищем полный bbox там
+            vertical_strip = bw.crop((max(0, x0_init - 2), 0, min(crop.width, x1_init + 2), crop.height))
+            full_vertical_bbox = vertical_strip.getbbox()
+            
+            # Используем найденную ширину
+            w_use = w_init
+            
+            if full_vertical_bbox:
+                # Координаты относительно vertical_strip, переводим в абсолютные
+                vs_x0, y_top_vs, vs_x1, y_bottom_vs = full_vertical_bbox
+                y_top = y_top_vs
+                y_bottom = y_bottom_vs
+                # Проверяем, что высота не слишком маленькая - если меньше ширины * 0.8, расширяем
+                h_found = y_bottom - y_top
+                if h_found < w_use * 0.8:  # Если высота слишком мала
+                    # Расширяем вниз до ширины (DataMatrix обычно квадратный)
+                    y_bottom = min(crop.height, y_top + w_use)
+            else:
+                # Fallback - используем квадрат по ширине
+                y_top = y0_init
+                y_bottom = min(crop.height, y_top + w_use)
+            
+            # Создаём финальные координаты
+            
+            x0_final = x0_init
+            y0_final = y_top
+            x1_final = x0_final + w_use  # Используем найденную ширину
+            x1_final = min(crop.width, x1_final)
+            y1_final = min(crop.height, y_bottom)  # Используем найденную высоту без обрезки
+            
+            # НЕ подрезаем снизу! Оставляем как есть
+            # Только добавляем padding
+            
+            # Добавляем небольшой padding
+            x0_final = max(0, x0_final - padding_px)
+            y0_final = max(0, y0_final - padding_px)
+            x1_final = min(crop.width, x1_final + padding_px)
+            y1_final = min(crop.height, y1_final + padding_px)  # Не обрезаем внизу!
+            
+            crop = crop.crop((x0_final, y0_final, x1_final, y1_final))
+
+        # Нормализуем до квадрата: берём наибольшую сторону и дополняем белым
+        w, h = crop.size
+        side = max(w, h)
+        square = Image.new('RGB', (side, side), 'white')
+        square.paste(crop, ((side - w)//2, (side - h)//2))
+
+        if debug and debug_dir:
+            try:
+                os.makedirs(debug_dir, exist_ok=True)
+                out_path = os.path.join(debug_dir, f"extracted_dm_p{page_index+1}_rast.png")
+                square.save(out_path)
+                print(f"Растеризация: сохранена вырезка: {out_path}")
+            except Exception as e:
+                print(f"Растеризация: не удалось сохранить картинку: {e}")
+
+        return square
+    except Exception as e:
+        if debug:
+            print(f"Растеризация ошибка: {e}")
+        return None
+
 def generate_datamatrix_image(code, target_size_mm=15, dpi=300):
     """Сгенерировать DataMatrix изображение из текста с высоким разрешением"""
     if not HAS_LIBDMTX:
@@ -120,7 +234,120 @@ def generate_datamatrix_image(code, target_size_mm=15, dpi=300):
         return img
 
 
-def create_multi_page_pdf(pages_text, csv_path, output_path, font_name, label_width_mm=99, label_height_mm=173, debug=False):
+def extract_datamatrix_image_from_pdf(pdf_path, page_index=0, debug=False, debug_dir=None):
+    """Извлечь изображение DataMatrix напрямую из PDF.
+
+    Используется pypdf>=3.15: у страницы есть коллекция images. Выбираем
+    наиболее "квадратное" изображение (соотношение сторон ближе к 1) с
+    наибольшей площадью. Если таких нет — берём просто самое крупное.
+    Возвращает PIL.Image или None.
+    """
+    try:
+        reader = pypdf.PdfReader(pdf_path)
+        if page_index < 0 or page_index >= len(reader.pages):
+            return None
+        page = reader.pages[page_index]
+        if not getattr(page, "images", None):
+            if debug:
+                print(f"Изображения на странице {page_index+1} не найдены через page.images")
+            return None
+
+        best_img = None
+        best_score = -1.0
+
+        for idx, img_obj in enumerate(page.images):
+            try:
+                img_bytes = img_obj.data
+                pil_img = Image.open(io.BytesIO(img_bytes))
+                pil_img.load()
+                width, height = pil_img.size
+                if debug:
+                    print(f"Найдено изображение #{idx+1}: {width}x{height}, filter={getattr(img_obj, 'filter', None)}, cs={getattr(img_obj, 'color_space', None)}")
+                if width == 0 or height == 0:
+                    continue
+                aspect = width / float(height)
+                # Квадратность: чем ближе к 1, тем лучше
+                squareness = 1.0 - abs(1.0 - aspect)
+                area = width * height
+                # Приоритизируем квадратные и большие изображения
+                score = squareness * 10_000 + area
+                if score > best_score:
+                    best_score = score
+                    # многие баркоды монохромные; конвертируем в RGB для совместимости
+                    best_img = pil_img.convert('RGB').copy()
+            except Exception:
+                continue
+
+        if best_img and debug and debug_dir:
+            try:
+                os.makedirs(debug_dir, exist_ok=True)
+                out_path = os.path.join(debug_dir, f"extracted_dm_p{page_index+1}.png")
+                best_img.save(out_path)
+                print(f"Сохранена извлечённая картинка: {out_path}")
+            except Exception as e:
+                print(f"Не удалось сохранить отладочную картинку: {e}")
+
+        return best_img
+    except Exception:
+        return None
+
+
+def extract_datamatrix_image_with_pymupdf(pdf_path, page_index=0, debug=False, debug_dir=None):
+    """Извлечь изображение DataMatrix с помощью PyMuPDF.
+
+    PyMuPDF возвращает список всех изображений, включая находящиеся внутри
+    форм/XObject. Выбираем самое квадратное и крупное, как в pypdf-версии.
+    """
+    if not HAS_PYMUPDF:
+        return None
+    try:
+        doc = fitz.open(pdf_path)
+        if page_index < 0 or page_index >= len(doc):
+            return None
+        page = doc[page_index]
+        imgs = page.get_images(full=True)
+        if debug:
+            print(f"PyMuPDF: найдено изображений на странице {page_index+1}: {len(imgs)}")
+        if not imgs:
+            return None
+        best = None
+        best_score = -1.0
+        for i, info in enumerate(imgs):
+            xref = info[0]
+            try:
+                base = doc.extract_image(xref)
+                img_bytes = base["image"]
+                pil_img = Image.open(io.BytesIO(img_bytes))
+                pil_img.load()
+                width, height = pil_img.size
+                if debug:
+                    print(f"PyMuPDF изображение #{i+1}: {width}x{height}, ext={base.get('ext')} ")
+                if width == 0 or height == 0:
+                    continue
+                aspect = width / float(height)
+                squareness = 1.0 - abs(1.0 - aspect)
+                area = width * height
+                score = squareness * 10_000 + area
+                if score > best_score:
+                    best_score = score
+                    best = pil_img.convert('RGB').copy()
+            except Exception:
+                continue
+        if best and debug and debug_dir:
+            try:
+                os.makedirs(debug_dir, exist_ok=True)
+                out_path = os.path.join(debug_dir, f"extracted_dm_p{page_index+1}_pymupdf.png")
+                best.save(out_path)
+                print(f"PyMuPDF: сохранена извлечённая картинка: {out_path}")
+            except Exception as e:
+                print(f"PyMuPDF: не удалось сохранить картинку: {e}")
+        return best
+    except Exception as e:
+        if debug:
+            print(f"PyMuPDF ошибка: {e}")
+        return None
+
+def create_multi_page_pdf(pages_text, csv_path, output_path, font_name, label_width_mm=99, label_height_mm=173, debug=False, source_pdf_path=None):
     """Создать многостраничный PDF"""
     from reportlab.pdfbase import pdfmetrics
     
@@ -144,8 +371,22 @@ def create_multi_page_pdf(pages_text, csv_path, output_path, font_name, label_wi
             print(f"Предупреждение: Не найдено название товара для текста '{extracted_text}' со страницы {page_num + 1}")
             continue
         
-        # Generate DataMatrix image
-        dm_image = generate_datamatrix_image(extracted_text)
+        # Пытаемся извлечь DataMatrix с исходной страницы
+        dm_image = None
+        if source_pdf_path is not None:
+            # Сначала пробуем pypdf
+            dm_image = extract_datamatrix_image_from_pdf(source_pdf_path, page_index=page_num, debug=debug, debug_dir="_debug_images")
+            # Если не нашли, пытаемся через PyMuPDF
+            if dm_image is None:
+                dm_image = extract_datamatrix_image_with_pymupdf(source_pdf_path, page_index=page_num, debug=debug, debug_dir="_debug_images")
+            # Если и это не помогло — делаем растеризацию и вырезку верхнего левого квадрата
+            if dm_image is None:
+                dm_image = extract_datamatrix_by_rasterization(source_pdf_path, page_index=page_num, debug=debug, debug_dir="_debug_images")
+            if debug and dm_image is None:
+                print(f"Страница {page_num + 1}: не удалось извлечь картинку, генерируем по тексту")
+        # Если извлечь не удалось — генерируем из текста как раньше
+        if dm_image is None:
+            dm_image = generate_datamatrix_image(extracted_text)
         
         # Convert PIL image to bytes for ImageReader
         img_byte_arr = io.BytesIO()
@@ -343,7 +584,7 @@ def main():
     
     # Создаём один PDF файл со всеми страницами
     create_multi_page_pdf(pages_text, args.csv, args.out, font_name, 
-                          label_width_mm=width_mm, label_height_mm=height_mm, debug=args.debug)
+                          label_width_mm=width_mm, label_height_mm=height_mm, debug=args.debug, source_pdf_path=args.pdf)
 
 
 if __name__ == '__main__':
